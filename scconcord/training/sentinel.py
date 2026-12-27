@@ -351,11 +351,34 @@ def materialize_config_manifest(
     panel_data = np.load(panel_path, allow_pickle=False)
     panel = panel_data["panel"].astype(np.int8)
     panel_type = str(panel_data["panel_type"].item()) if "panel_type" in panel_data else "unknown"
+    panel_build_rows = (
+        np.asarray(panel_data["panel_build_rows"], dtype=np.int64)
+        if "panel_build_rows" in panel_data
+        else np.empty(0, dtype=np.int64)
+    )
     panel_build_sha = (
         str(panel_data["panel_build_rows_sha256"].item())
         if "panel_build_rows_sha256" in panel_data
-        else base_manifest.get("panel_build_rows_sha256", "")
+        else (hashlib.sha256(panel_build_rows.tobytes()).hexdigest() if panel_build_rows.size else "")
     )
+    if panel_build_rows.size:
+        heldout_rows = np.unique(
+            np.concatenate(
+                [
+                    np.asarray([int(x["row_index"]) for x in base_manifest["gate"]], dtype=np.int64),
+                    np.asarray([int(x["row_index"]) for x in base_manifest["audit"]], dtype=np.int64),
+                    np.asarray(base_manifest.get("panel_audit_rows", []), dtype=np.int64),
+                ]
+            )
+        )
+        overlap = np.intersect1d(panel_build_rows, heldout_rows)
+        if overlap.size > 0:
+            raise ValueError(
+                f"Cannot re-bind manifest: {overlap.size} rows overlap between panel_build_rows and held-out cohorts"
+            )
+    if base_manifest.get("panel_build_rows_sha256") and panel_build_sha:
+        if panel_build_sha != base_manifest["panel_build_rows_sha256"]:
+            raise ValueError("Cannot re-bind manifest to a panel built from a different panel_build_rows cohort")
     bound = dict(base_manifest)
     bound.pop("manifest_sha256", None)
     bound["base_manifest_sha256"] = base_manifest["manifest_sha256"]

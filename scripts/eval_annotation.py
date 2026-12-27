@@ -26,6 +26,8 @@ def main() -> None:
     p.add_argument("--datasets", default=",".join(DATASETS))
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--no-concat", action="store_true")
+    p.add_argument("--trust-scbenchmark-pt", action="store_true",
+                   help="Explicitly consent to pickle-loading trusted SCBenchmark <dataset>_data.pt files")
     p.add_argument("--allow-unsafe-pickle", action="store_true",
                    help="Allow loading trusted full trainer-state checkpoints via pickle")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -45,6 +47,7 @@ def main() -> None:
             datasets=datasets,
             schemes=schemes,
             device=torch.device(args.device),
+            trust_benchmark_payloads=args.trust_scbenchmark_pt,
         )
     else:
         if args.checkpoint is None:
@@ -61,6 +64,7 @@ def main() -> None:
             device=torch.device(args.device),
             batch_size=args.batch_size,
             allow_unsafe_pickle=args.allow_unsafe_pickle,
+            trust_benchmark_payloads=args.trust_scbenchmark_pt,
         )
 
     compact = {

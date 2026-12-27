@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
-[![Release](https://img.shields.io/badge/Release-v1.0.2--ismb2027-green.svg)](https://github.com/kikixiong/scConcord/releases/tag/v1.0.2-ismb2027)
+[![Release](https://img.shields.io/badge/Release-v1.0.0--ismb2027-green.svg)](https://github.com/kikixiong/scConcord/releases/tag/v1.0.0-ismb2027)
 
 ---
 
@@ -228,6 +228,7 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 python scripts/eval_annotation.py \
   --vocab-path data/vocab.json \
   --data-dir data/annotation_benchmarks \
   --protocols weighted512,uniform512,weighted256 \
+  --trust-scbenchmark-pt \
   --out-dir runs/eval/A_scConcord_primary_K0
 
 # Split-fitted PCA-256 reference baseline (no checkpoint required)
@@ -236,6 +237,7 @@ python scripts/eval_annotation.py \
   --vocab-path data/vocab.json \
   --data-dir data/annotation_benchmarks \
   --protocols weighted512,uniform512 \
+  --trust-scbenchmark-pt \
   --out-dir runs/eval/pca256
 ```
 
@@ -289,7 +291,7 @@ python scripts/replay_controller.py \
 
 ## Release Scope
 
-This release (`v1.0.2-ismb2027`) provides the complete training, partitioning, sentinel gating + independent audit evaluation, matched-fork, counterfactual controller replay, and downstream evaluation codebase for all same-family `scConcord` / `scConcord+FI` variants (Rows A&ndash;H), the split-fitted `PCA-256` baseline, unseen expression-swap diagnostics, Han hESC QK-attention + co-expression GRN evaluation, and held-out MaxCut cut-preservation audits. External foundation-model baselines (`scGPT`, `Geneformer V2-104M`) use their respective upstream repositories and checkpoints on the identical `uniform512` candidate samples.
+This release (`v1.0.0-ismb2027`) provides the complete training, partitioning, sentinel gating + independent audit evaluation, matched-fork, counterfactual controller replay, and downstream evaluation codebase for all same-family `scConcord` / `scConcord+FI` variants (Rows A&ndash;H), the split-fitted `PCA-256` baseline, unseen expression-swap diagnostics, Han hESC QK-attention + co-expression GRN evaluation, and held-out MaxCut cut-preservation audits. External foundation-model baselines (`scGPT`, `Geneformer V2-104M`) use their respective upstream repositories and checkpoints on the identical `uniform512` candidate samples.
 
 ---
 

@@ -34,5 +34,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install --index-url https://download.pytorch.org/whl/cpu torch
           pip install -e ".[dev,grn]"
-      - name: Verify real BenGRN 1.2.4 scorer compatibility
-        run: pytest -v tests/test_grn_bengrn_optional.py
+      - name: Verify real BenGRN 1.2.4 scorer and scikit-misc HVG compatibility
+        env:
+          SCCONCORD_REQUIRE_BENGRN: "1"
+        run: |
+          python -c "import skmisc, scanpy, bengrn; print('GRN stack OK')"
+          pytest -v tests/test_grn_bengrn_optional.py

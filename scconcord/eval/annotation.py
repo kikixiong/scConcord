@@ -74,11 +74,12 @@ def _set_deterministic_seed(seed: int, device: torch.device) -> bool:
     return prev_det
 
 
-def load_benchmark_payload(path: Path, *, allow_unsafe_pickle: bool = True) -> dict[str, Any]:
-    """Load SCBenchmark `<dataset>_data.pt` payload (contains Python label lists & NumPy arrays)."""
+def load_benchmark_payload(path: Path, *, allow_unsafe_pickle: bool = False) -> dict[str, Any]:
+    """Load SCBenchmark `<dataset>_data.pt` payload (requires explicit allow_unsafe_pickle=True)."""
     if not allow_unsafe_pickle:
         raise ValueError(
-            "SCBenchmark .pt benchmark files store Python string lists and NumPy arrays requiring pickle loading."
+            f"Refusing unrestricted pickle load for {path}; pass allow_unsafe_pickle=True "
+            f"(or --trust-scbenchmark-pt on the CLI) for trusted SCBenchmark .pt files."
         )
     data = torch.load(path, map_location="cpu", weights_only=False)
     n = len(data["cls_name"])
@@ -540,6 +541,7 @@ def evaluate_pca_suite(
     schemes: Sequence[str] = ("legacy_unstratified",),
     n_components: int = 256,
     device: torch.device = torch.device("cpu"),
+    trust_benchmark_payloads: bool = False,
 ) -> dict[str, Any]:
     """Run split-fitted PCA-256 reference baseline across protocols and datasets (Table 1)."""
     t0 = time.time()
@@ -553,7 +555,9 @@ def evaluate_pca_suite(
             per_dataset: dict[str, Any] = {}
             per_ds_by_seed: dict[str, dict[int, dict[str, Any]]] = {}
             for ds in datasets:
-                payload = load_benchmark_payload(data_dir / f"{ds}_data.pt")
+                payload = load_benchmark_payload(
+                    data_dir / f"{ds}_data.pt", allow_unsafe_pickle=trust_benchmark_payloads
+                )
                 agg, by_seed = evaluate_pca_baseline(
                     payload, vocab, weighted=weighted, n_components=n_components,
                     budget=budget, seeds=SEEDS, scheme=scheme, device=device, return_per_seed=True,
@@ -633,6 +637,7 @@ def evaluate_annotation_suite(
     device: torch.device = torch.device("cpu"),
     batch_size: int = 128,
     allow_unsafe_pickle: bool = False,
+    trust_benchmark_payloads: bool = False,
 ) -> dict[str, Any]:
     """Run full matched-protocol 5-seed frozen annotation evaluation across benchmarks."""
     t0 = time.time()
@@ -648,7 +653,9 @@ def evaluate_annotation_suite(
 
         per_ds_feats: dict[str, tuple[dict[str, np.ndarray], np.ndarray, np.ndarray, int, dict[str, Any]]] = {}
         for ds in datasets:
-            payload = load_benchmark_payload(data_dir / f"{ds}_data.pt")
+            payload = load_benchmark_payload(
+                data_dir / f"{ds}_data.pt", allow_unsafe_pickle=trust_benchmark_payloads
+            )
             names = sorted(set(payload["cls_name"]))
             name_to_idx = {nm: i for i, nm in enumerate(names)}
             labels = np.asarray([name_to_idx[x] for x in payload["cls_name"]], dtype=np.int64)

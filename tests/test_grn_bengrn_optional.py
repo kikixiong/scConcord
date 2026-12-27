@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import pytest
+from scipy import sparse
 
 from scconcord.eval.grn_han import compute_coexpression_baselines, score_han_features
-from scipy import sparse
 
 
 def test_require_bengrn_flag_behavior() -> None:
@@ -18,11 +20,15 @@ def test_require_bengrn_flag_behavior() -> None:
     truth[2, 15:19] = True
     truth[3, 1:4] = True
 
+    must_have_bengrn = os.environ.get("SCCONCORD_REQUIRE_BENGRN", "0") == "1"
     try:
         from bengrn.base import compute_pr as _  # noqa: F401
         has_bengrn = hasattr(np, "trapz")
     except ImportError:
         has_bengrn = False
+
+    if must_have_bengrn:
+        assert has_bengrn, "SCCONCORD_REQUIRE_BENGRN=1 set, but bengrn==1.2.4 with numpy<2.4 is unavailable"
 
     if has_bengrn:
         res = score_han_features(features, truth, require_bengrn=True)

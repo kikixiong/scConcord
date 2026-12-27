@@ -191,29 +191,36 @@ def _validate_state_compatibility(
     panel_sha: str,
     manifest_sha: str,
     dataset_rows: int,
+    total_steps_planned: int,
 ) -> None:
-    """Validate immutable data/panel/batch compatibility before resuming or forking."""
-    for field, expected in (
+    """Validate immutable data/panel/manifest/schedule compatibility before resuming or forking."""
+    required_common = (
         ("panel_sha256", panel_sha),
+        ("manifest_sha256", manifest_sha),
         ("dataset_rows", dataset_rows),
         ("batch_size", args.batch_size),
         ("view_sampler", args.view_sampler),
-    ):
-        saved = state.get(field)
-        if saved is not None and saved != expected:
+        ("seed", args.seed),
+        ("total_steps_planned", total_steps_planned),
+        ("ramp_fraction", args.ramp_fraction),
+    )
+    for field, expected in required_common:
+        if field not in state:
+            raise ValueError(f"Cannot {mode}: checkpoint is missing required compatibility field {field!r}")
+        if state[field] != expected:
             raise ValueError(
-                f"Cannot {mode}: checkpoint {field}={saved!r} disagrees with current {expected!r}"
+                f"Cannot {mode}: checkpoint {field}={state[field]!r} disagrees with current {expected!r}"
             )
     if mode == "resume":
         for field, expected in (
-            ("manifest_sha256", manifest_sha),
             ("bio_schedule", args.bio_schedule),
             ("hard_negative_k", args.hard_negative_k),
         ):
-            saved = state.get(field)
-            if saved is not None and saved != expected:
+            if field not in state:
+                raise ValueError(f"Cannot resume: checkpoint missing field {field!r}")
+            if state[field] != expected:
                 raise ValueError(
-                    f"Cannot resume same arm: checkpoint {field}={saved!r} != {expected!r}. "
+                    f"Cannot resume same arm: checkpoint {field}={state[field]!r} != {expected!r}. "
                     f"Use --fork-from to branch into a different schedule or K."
                 )
 
@@ -221,6 +228,8 @@ def _validate_state_compatibility(
 def train(args: argparse.Namespace) -> dict[str, Any]:
     if args.resume_state and args.fork_from:
         raise ValueError("Specify at most one of --resume-state and --fork-from")
+    if args.auto_resume and (args.resume_state or args.fork_from):
+        raise ValueError("--auto-resume cannot be combined with explicit --resume-state or --fork-from")
     use_cuda = args.device == "cuda"
     if use_cuda:
         if not torch.cuda.is_available():
@@ -240,7 +249,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     degree = panel_data["degree"].astype(np.float32)
     if len(panel) != len(vocab):
         raise ValueError(f"Panel length {len(panel)} does not match vocabulary size {len(vocab)}")
-    if args.panel_type is not None and "panel_type" in panel_data:
+    if args.panel_type is not None:
+        if "panel_type" not in panel_data:
+            raise ValueError(
+                f"Config requires panel_type={args.panel_type!r}, but {args.panel_path} lacks 'panel_type' metadata"
+            )
         actual_panel_type = str(panel_data["panel_type"].item())
         if actual_panel_type != args.panel_type:
             raise ValueError(
@@ -414,6 +427,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             panel_sha=panel_sha,
             manifest_sha=manifest_sha,
             dataset_rows=len(full_dataset),
+            total_steps_planned=total_steps_planned,
         )
         model.load_state_dict(st["model"], strict=True)
         optimizer.load_state_dict(st["optimizer"])
@@ -455,7 +469,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     online_path = save_dir / "sentinel_online.jsonl"
     metrics_path = save_dir / "metrics.jsonl"
 
-    def save_trainer_state(ep_idx: int, b_idx: int, ep_done: bool, target_name: str = "latest-trainer-state.pt") -> Path:
+    def save_trainer_state(
+        ep_idx: int,
+        b_idx: int,
+        ep_done: bool,
+        target_name: str = "latest-trainer-state.pt",
+        *,
+        immutable: bool = False,
+    ) -> Path:
+        dst = save_dir / target_name
+        if immutable and dst.exists():
+            raise FileExistsError(f"Refusing to overwrite immutable snapshot: {dst}")
         ep_done_eff = bool(ep_done or (b_idx + 1 == steps_per_epoch))
         nxt_ep, nxt_b, _ = checkpoint_position(ep_idx, b_idx + 1, steps_per_epoch, epoch_complete=ep_done_eff)
         payload: dict[str, Any] = {
@@ -479,7 +503,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "bio_schedule": args.bio_schedule,
             "hard_negative_k": args.hard_negative_k,
             "view_sampler": args.view_sampler,
+            "seed": args.seed,
             "batch_size": args.batch_size,
+            "total_steps_planned": total_steps_planned,
+            "ramp_fraction": args.ramp_fraction,
             "dataset_rows": len(full_dataset),
             "panel_sha256": panel_sha,
             "manifest_sha256": manifest_sha,
@@ -488,7 +515,6 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             payload["scaler"] = scaler.state_dict()
         if use_cuda:
             payload["cuda_rng"] = torch.cuda.get_rng_state_all()
-        dst = save_dir / target_name
         tmp = save_dir / f"{target_name}.tmp"
         torch.save(payload, tmp)
         os.replace(tmp, dst)
@@ -688,7 +714,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
             if total_iter in save_at_steps:
                 snap = save_trainer_state(
-                    epoch, batch_index, False, target_name=f"trainer-state-step{total_iter}.pt"
+                    epoch, batch_index, False,
+                    target_name=f"trainer-state-step{total_iter}.pt",
+                    immutable=True,
                 )
                 saved_snapshots.append(str(snap))
 

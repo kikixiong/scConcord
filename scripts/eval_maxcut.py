@@ -26,6 +26,8 @@ def main() -> None:
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--max-cells", type=int, default=5_000,
                    help="Number of panel_audit_rows evaluated (manuscript reserves 10,000 and evaluates first 5,000)")
+    p.add_argument("--allow-missing-build-rows", action="store_true",
+                   help="Allow auditing legacy panel .npz artifacts that omit panel_build_rows provenance")
     args = p.parse_args()
 
     manifest = json.loads(args.sentinel_manifest.read_text(encoding="utf-8"))
@@ -33,18 +35,24 @@ def main() -> None:
     audit_rows = np.sort(all_audit_rows[: args.max_cells])
 
     mc = np.load(args.maxcut_panel, allow_pickle=False)
-    if "panel_build_rows_sha256" in mc and manifest.get("panel_build_rows_sha256"):
-        mc_hash = str(mc["panel_build_rows_sha256"].item())
-        if mc_hash and mc_hash != str(manifest["panel_build_rows_sha256"]):
+    if "panel_build_rows" not in mc:
+        if not args.allow_missing_build_rows:
             raise ValueError(
-                f"panel_build_rows_sha256 mismatch: panel={mc_hash} vs manifest={manifest['panel_build_rows_sha256']}"
+                f"{args.maxcut_panel} lacks 'panel_build_rows' needed to enforce zero overlap with panel_audit_rows. "
+                f"Rebuild with scripts/build_partition.py or pass --allow-missing-build-rows explicitly."
             )
-    if "panel_build_rows" in mc:
+    else:
         build_rows = np.asarray(mc["panel_build_rows"], dtype=np.int64)
         overlap = np.intersect1d(build_rows, all_audit_rows)
         if overlap.size > 0:
             raise ValueError(
                 f"Holdout integrity failure: {overlap.size} rows overlap between panel_build_rows and panel_audit_rows"
+            )
+    if "panel_build_rows_sha256" in mc and manifest.get("panel_build_rows_sha256"):
+        mc_hash = str(mc["panel_build_rows_sha256"].item())
+        if mc_hash and mc_hash != str(manifest["panel_build_rows_sha256"]):
+            raise ValueError(
+                f"panel_build_rows_sha256 mismatch: panel={mc_hash} vs manifest={manifest['panel_build_rows_sha256']}"
             )
 
     maxcut_panel = mc["panel"].astype(np.int8)

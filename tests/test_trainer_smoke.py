@@ -212,3 +212,28 @@ def test_end_to_end_cpu_training_smoke_snapshot_and_fork(tmp_path: Path, hard_k:
     assert fork_summary["start_step"] == 2
     assert fork_summary["total_iter"] == 3
     assert fork_summary["final_beta"] == 0.0
+
+    # Verify immutable snapshot refuses overwrite when saving at step 2 again
+    with pytest.raises(FileExistsError, match="immutable snapshot"):
+        train(args)
+
+    # Verify --auto-resume cannot combine with explicit --fork-from
+    bad_combo = parse_args_with_config(
+        [
+            "--arm", "bad_combo",
+            "--panel-type", "maxcut",
+            "--save-dir", str(fork_dir),
+            "--train-path", str(train_path),
+            "--vocab-path", str(vocab_path),
+            "--panel-path", str(panel_path),
+            "--sentinel-manifest", str(manifest_path),
+            "--fork-from", str(save_dir / "trainer-state-step2.pt"),
+            "--auto-resume",
+            "--view-sampler", "weighted50",
+            "--bio-schedule", "never",
+            "--hard-negative-k", "0",
+            "--device", "cpu",
+        ]
+    )
+    with pytest.raises(ValueError, match="--auto-resume"):
+        train(bad_combo)

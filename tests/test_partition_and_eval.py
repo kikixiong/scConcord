@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import numpy as np
 from scipy import sparse
 import torch
@@ -16,6 +17,7 @@ from scconcord.eval.annotation import (
     _aggregate_macro_within_seed,
     evaluate_one,
     evaluate_pca_baseline,
+    load_benchmark_payload,
     paired_wilcoxon_10ds,
 )
 from scconcord.eval.grn_han import (
@@ -119,6 +121,11 @@ def test_annotation_probe_rare_recall_and_pca_baseline() -> None:
         datasets=list(by_seed_a),
     )
     assert w["wins"] == 4 and w["losses"] == 0 and np.isclose(w["mean_diff"], 2.0)
+
+    # Verify benchmark .pt loader requires explicit allow_unsafe_pickle=True
+    import pytest
+    with pytest.raises(ValueError, match="allow_unsafe_pickle=True"):
+        load_benchmark_payload(Path("nonexistent.pt"))
 
 
 def test_unseen_perturbation_order_only_exact_invariance() -> None:
