@@ -1,0 +1,19 @@
+{
+  "arm": "H_simple_joint",
+  "description": "Simple joint baseline (Table 2 Row H): balanced random partition, uniform subsampling, fixed early onset at epoch 2 (28.1k), and K=0 negatives (11.4h on 1x RTX 3090).",
+  "panel_type": "balanced_random",
+  "view_sampler": "uniform",
+  "bio_schedule": "fixed2ep",
+  "hard_negative_k": 0,
+  "epochs": 10,
+  "batch_size": 128,
+  "lr": 0.0002,
+  "warmup_iters": 10000,
+  "cl_warmup_steps": 5000,
+  "beta_max": 1.0,
+  "ramp_fraction": 0.30,
+  "perturb_rate": 0.05,
+  "mask_ratio": 0.4,
+  "train_maxseq": 512,
+  "seed": 42
+}

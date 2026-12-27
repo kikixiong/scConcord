@@ -1,0 +1,19 @@
+{
+  "arm": "C_wo_CL_beta0",
+  "description": "Reconstruction-only control (Table 2 Row C): exact same MLM+MVC backbone, MaxCut views, and weighted50 sampling with beta=0 throughout (11.5h on 1x RTX 3090).",
+  "panel_type": "maxcut",
+  "view_sampler": "weighted50",
+  "bio_schedule": "never",
+  "hard_negative_k": 0,
+  "epochs": 10,
+  "batch_size": 128,
+  "lr": 0.0002,
+  "warmup_iters": 10000,
+  "cl_warmup_steps": 5000,
+  "beta_max": 0.0,
+  "ramp_fraction": 0.30,
+  "perturb_rate": 0.05,
+  "mask_ratio": 0.4,
+  "train_maxseq": 512,
+  "seed": 42
+}

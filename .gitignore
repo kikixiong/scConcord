@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.hypothesis/
+.mypy_cache/
+.ruff_cache/
+archived_logs/
+latest_logs/
+
+# Environments
+.venv/
+venv/
+env/
+
+# Data, checkpoints, and experiment outputs (top-level only)
+/data/
+/runs/
+/outputs/
+/checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.parquet
+*.npy
+*.npz
+*.h5ad
+*.h5
+*.loom
+*.csv
+*.tsv
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo

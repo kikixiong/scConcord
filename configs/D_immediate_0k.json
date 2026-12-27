@@ -1,0 +1,19 @@
+{
+  "arm": "D_immediate_0k",
+  "description": "Immediate contrastive onset ablation (Table 2 Row D): fixed onset at step 0 with half-cosine ramp and K=4 negatives (107.5h on 1x RTX 3090).",
+  "panel_type": "maxcut",
+  "view_sampler": "weighted50",
+  "bio_schedule": "fixed0k",
+  "hard_negative_k": 4,
+  "epochs": 10,
+  "batch_size": 128,
+  "lr": 0.0002,
+  "warmup_iters": 10000,
+  "cl_warmup_steps": 5000,
+  "beta_max": 1.0,
+  "ramp_fraction": 0.30,
+  "perturb_rate": 0.05,
+  "mask_ratio": 0.4,
+  "train_maxseq": 512,
+  "seed": 42
+}
