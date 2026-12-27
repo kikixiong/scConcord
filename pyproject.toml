@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scconcord"
-version = "1.0.1"
+version = "1.0.2"
 description = "scConcord: Transcriptome-Aware Contrastive Single-Cell Pretraining"
 readme = "README.md"
 license = {text = "MIT"}

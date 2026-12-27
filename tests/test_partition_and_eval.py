@@ -12,7 +12,12 @@ from scconcord.data.partition import (
     build_coexpression_graph,
     build_maxcut_partition,
 )
-from scconcord.eval.annotation import evaluate_one, evaluate_pca_baseline
+from scconcord.eval.annotation import (
+    _aggregate_macro_within_seed,
+    evaluate_one,
+    evaluate_pca_baseline,
+    paired_wilcoxon_10ds,
+)
 from scconcord.eval.grn_han import (
     compute_coexpression_baselines,
     compute_head_features,
@@ -101,6 +106,19 @@ def test_annotation_probe_rare_recall_and_pca_baseline() -> None:
     }
     pca_res = evaluate_pca_baseline(payload, vocab, weighted=False, n_components=8, budget=16, seeds=(42, 43))
     assert "linear_accuracy_epoch_final" in pca_res
+
+    # Verify per-seed macro aggregation + paired Wilcoxon
+    by_seed_a = {f"D{i}": {42: {"m": 80.0 + i}, 43: {"m": 81.0 + i}} for i in range(4)}
+    by_seed_b = {f"D{i}": {42: {"m": 78.0 + i}, 43: {"m": 79.0 + i}} for i in range(4)}
+    mac_a = _aggregate_macro_within_seed(by_seed_a, list(by_seed_a), seeds=(42, 43))
+    assert np.isclose(mac_a["m"]["mean"], 82.0) and mac_a["m"]["std"] > 0.0
+    w = paired_wilcoxon_10ds(
+        {k: {"m": {"mean": 80.0 + i}} for i, k in enumerate(by_seed_a)},
+        {k: {"m": {"mean": 78.0 + i}} for i, k in enumerate(by_seed_b)},
+        metric="m",
+        datasets=list(by_seed_a),
+    )
+    assert w["wins"] == 4 and w["losses"] == 0 and np.isclose(w["mean_diff"], 2.0)
 
 
 def test_unseen_perturbation_order_only_exact_invariance() -> None:

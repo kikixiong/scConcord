@@ -19,5 +19,20 @@ jobs:
           python -m pip install --upgrade pip
           pip install --index-url https://download.pytorch.org/whl/cpu torch
           pip install -e ".[dev]"
-      - name: Run unit tests
+      - name: Run core unit tests
         run: pytest -v
+
+  grn-bengrn-compat:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install CPU + optional BenGRN 1.2.4 dependencies (NumPy <2.4)
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -e ".[dev,grn]"
+      - name: Verify real BenGRN 1.2.4 scorer compatibility
+        run: pytest -v tests/test_grn_bengrn_optional.py

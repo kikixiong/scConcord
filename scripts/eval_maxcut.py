@@ -33,6 +33,12 @@ def main() -> None:
     audit_rows = np.sort(all_audit_rows[: args.max_cells])
 
     mc = np.load(args.maxcut_panel, allow_pickle=False)
+    if "panel_build_rows_sha256" in mc and manifest.get("panel_build_rows_sha256"):
+        mc_hash = str(mc["panel_build_rows_sha256"].item())
+        if mc_hash and mc_hash != str(manifest["panel_build_rows_sha256"]):
+            raise ValueError(
+                f"panel_build_rows_sha256 mismatch: panel={mc_hash} vs manifest={manifest['panel_build_rows_sha256']}"
+            )
     if "panel_build_rows" in mc:
         build_rows = np.asarray(mc["panel_build_rows"], dtype=np.int64)
         overlap = np.intersect1d(build_rows, all_audit_rows)

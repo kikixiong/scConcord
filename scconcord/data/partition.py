@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional, Sequence, Union
+from typing import Any, Iterable, Mapping, Optional, Union
 
 import numpy as np
 from scipy import sparse
@@ -97,8 +97,9 @@ def extract_topk_undirected_edges(
         ci = indices[s:e]
         vi = data[s:e]
         if len(vi) > topk:
-            idx = np.argpartition(vi, -topk)[-topk:]
-            ci, vi = ci[idx], vi[idx]
+            # Deterministic tie-breaking matching reference: descending weight, then ascending gene ID
+            ord_idx = np.lexsort((ci, -vi))[:topk]
+            ci, vi = ci[ord_idx], vi[ord_idx]
         rows_list.append(np.full(len(ci), i, dtype=np.int32))
         cols_list.append(ci.astype(np.int32))
         vals_list.append(vi.astype(np.float64))
@@ -151,6 +152,7 @@ def build_coexpression_graph(
         if len(genes) > top_genes_per_cell:
             top_idx = np.argpartition(exprs, -top_genes_per_cell)[-top_genes_per_cell:]
             genes = genes[top_idx]
+        genes = np.unique(genes)
         rows.append(np.full(len(genes), n_valid, dtype=np.int32))
         cols.append(genes.astype(np.int32))
         n_valid += 1

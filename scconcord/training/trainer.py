@@ -197,6 +197,7 @@ def _validate_state_compatibility(
         ("panel_sha256", panel_sha),
         ("dataset_rows", dataset_rows),
         ("batch_size", args.batch_size),
+        ("view_sampler", args.view_sampler),
     ):
         saved = state.get(field)
         if saved is not None and saved != expected:
@@ -208,7 +209,6 @@ def _validate_state_compatibility(
             ("manifest_sha256", manifest_sha),
             ("bio_schedule", args.bio_schedule),
             ("hard_negative_k", args.hard_negative_k),
-            ("view_sampler", args.view_sampler),
         ):
             saved = state.get(field)
             if saved is not None and saved != expected:
@@ -287,6 +287,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     else:
         sentinel_dataset = full_dataset
     gate_dataset = Subset(sentinel_dataset, python_indices(gate_indices))
+    audit_dataset = Subset(sentinel_dataset, python_indices(audit_indices)) if len(audit_indices) >= 2 else None
 
     train_sampler = DeterministicBlockSampler(
         training_indices,
@@ -739,6 +740,23 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     tmp_m = model_path.with_suffix(".pt.tmp")
     torch.save(model.state_dict(), tmp_m)
     os.replace(tmp_m, model_path)
+
+    audit_final: Optional[dict[str, float]] = None
+    if audit_dataset is not None:
+        audit_final = run_sentinel_probe(
+            model=model,
+            dataset=audit_dataset,
+            collator=gate_collator,
+            batch_size=args.probe_batch_size,
+            device=device,
+            cls_token_id=cls_id,
+            pad_token_id=pad_id,
+            cls_value=cls_value,
+            mask_value=mask_value,
+            degree=degree,
+            fp16=fp16,
+        )
+        atomic_json_write(save_dir / "sentinel_audit_final.json", {"step": total_iter, **audit_final})
 
     summary = {
         "complete": bool(full_budget_reached),

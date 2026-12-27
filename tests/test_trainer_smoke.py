@@ -178,6 +178,7 @@ def test_end_to_end_cpu_training_smoke_snapshot_and_fork(tmp_path: Path, hard_k:
     assert not (save_dir / "model-ep1.pt").is_file()
     assert (save_dir / "trainer-state-step2.pt").is_file()
     assert (save_dir / "sentinel_online.jsonl").is_file()
+    assert (save_dir / "sentinel_audit_final.json").is_file()
     if hard_k == 4:
         assert summary["hard_negative_steps"] >= 1
 

@@ -3,7 +3,7 @@
 from scconcord.model.backbone import FrozenEncoder, ModelConfig, load_encoder, scModel, scModelCL
 from scconcord.vocab import GeneVocab, masked_mse_loss
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 __all__ = [
     "__version__",
