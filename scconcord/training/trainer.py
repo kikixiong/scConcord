@@ -1,4 +1,4 @@
-"""Unified scConcord trainer supporting scConcord (K=0), scConcord+FI (K=4), and Table 2 ablations."""
+"""Unified scConcord trainer supporting scConcord (K=0), scConcord+FI (K=4), matched forks, and Table 2 ablations."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import random
 import time
-from typing import Any, Mapping, Optional
+from typing import Any, Optional
 
 import numpy as np
 import torch
@@ -43,7 +43,9 @@ from scconcord.training.controller import (
 from scconcord.training.reconstruction import RECONSTRUCTION_PROTOCOL
 from scconcord.training.sentinel import (
     complement_training_indices,
+    dataset_fingerprint,
     load_and_validate_manifest,
+    prepare_model_inputs,
     python_indices,
     run_sentinel_probe,
 )
@@ -83,10 +85,18 @@ def health_reason(
     return None
 
 
+def _parse_step_set(raw: str) -> set[int]:
+    if not raw.strip():
+        return set()
+    return {int(tok.strip()) for tok in raw.split(",") if tok.strip()}
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Train scConcord / scConcord+FI or Table 2 ablation arms.")
     p.add_argument("--config", type=Path, default=None, help="Optional JSON config (e.g. configs/A_scConcord_primary_K0.json)")
     p.add_argument("--arm", default=None, help="Run name / ablation identifier")
+    p.add_argument("--panel-type", dest="panel_type", choices=["maxcut", "balanced_random"], default=None,
+                   help="Expected partition type; validated against panel .npz metadata if present")
     p.add_argument("--save-dir", "--save_dir", dest="save_dir", type=Path, required=True)
     p.add_argument("--train-path", "--train_path", dest="train_path", type=Path, required=True)
     p.add_argument("--vocab-path", "--vocab_path", dest="vocab_path", type=Path, required=True)
@@ -97,7 +107,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--view-sampler", "--view_sampler", dest="view_sampler", choices=["weighted50", "uniform"], default=None)
     p.add_argument("--bio-schedule", "--bio_schedule", dest="bio_schedule", choices=["competence_gpc", "never", "fixed0k", "fixed2ep"], default=None)
     p.add_argument("--hard-negative-k", "--hard_negative_k", dest="hard_negative_k", type=int, choices=[0, 4], default=None)
-    p.add_argument("--resume-state", "--resume_state", dest="resume_state", default="")
+    p.add_argument("--resume-state", "--resume_state", dest="resume_state", default="",
+                   help="Resume an interrupted run of the SAME arm/config (validates matching schedule/sampler/panel/manifest)")
+    p.add_argument("--fork-from", dest="fork_from", default="",
+                   help="Fork a matched continuation (e.g. Rows A or C from Row B's trainer-state-step94300.pt)")
+    p.add_argument("--auto-resume", action="store_true",
+                   help="If save_dir/latest-trainer-state.pt exists, automatically resume from it")
+    p.add_argument("--save-at-steps", default="",
+                   help="Comma-separated step numbers at which to write immutable trainer-state-step<N>.pt snapshots (e.g. 94300)")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--batch-size", "--batch_size", dest="batch_size", type=int, default=128)
@@ -166,27 +183,44 @@ def parse_args_with_config(argv: Optional[list[str]] = None) -> argparse.Namespa
     return args
 
 
-def merge_config_with_args(args: argparse.Namespace) -> argparse.Namespace:
-    """Backward-compatible helper filling unset required fields from args.config if present."""
-    if getattr(args, "config", None) is not None:
-        cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
-        for key, value in cfg.items():
-            attr = key.replace("-", "_")
-            if hasattr(args, attr) and getattr(args, attr) is None:
-                setattr(args, attr, value)
-    if args.arm is None:
-        args.arm = "scconcord_run"
-    if args.view_sampler is None:
-        args.view_sampler = "weighted50"
-    if args.bio_schedule is None:
-        args.bio_schedule = "competence_gpc"
-    if args.hard_negative_k is None:
-        args.hard_negative_k = 0
-    return args
+def _validate_state_compatibility(
+    state: dict[str, Any],
+    *,
+    mode: str,
+    args: argparse.Namespace,
+    panel_sha: str,
+    manifest_sha: str,
+    dataset_rows: int,
+) -> None:
+    """Validate immutable data/panel/batch compatibility before resuming or forking."""
+    for field, expected in (
+        ("panel_sha256", panel_sha),
+        ("dataset_rows", dataset_rows),
+        ("batch_size", args.batch_size),
+    ):
+        saved = state.get(field)
+        if saved is not None and saved != expected:
+            raise ValueError(
+                f"Cannot {mode}: checkpoint {field}={saved!r} disagrees with current {expected!r}"
+            )
+    if mode == "resume":
+        for field, expected in (
+            ("manifest_sha256", manifest_sha),
+            ("bio_schedule", args.bio_schedule),
+            ("hard_negative_k", args.hard_negative_k),
+            ("view_sampler", args.view_sampler),
+        ):
+            saved = state.get(field)
+            if saved is not None and saved != expected:
+                raise ValueError(
+                    f"Cannot resume same arm: checkpoint {field}={saved!r} != {expected!r}. "
+                    f"Use --fork-from to branch into a different schedule or K."
+                )
 
 
 def train(args: argparse.Namespace) -> dict[str, Any]:
-    args = merge_config_with_args(args)
+    if args.resume_state and args.fork_from:
+        raise ValueError("Specify at most one of --resume-state and --fork-from")
     use_cuda = args.device == "cuda"
     if use_cuda:
         if not torch.cuda.is_available():
@@ -199,11 +233,23 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     set_seed(args.seed)
 
     vocab = GeneVocab.from_file(args.vocab_path)
-    panel_data = np.load(args.panel_path)
+    vocab.validate_special_tokens(("<pad>", "<cls>"), require_contiguous=True)
+
+    panel_data = np.load(args.panel_path, allow_pickle=False)
     panel = panel_data["panel"].astype(np.int8)
     degree = panel_data["degree"].astype(np.float32)
+    if len(panel) != len(vocab):
+        raise ValueError(f"Panel length {len(panel)} does not match vocabulary size {len(vocab)}")
+    if args.panel_type is not None and "panel_type" in panel_data:
+        actual_panel_type = str(panel_data["panel_type"].item())
+        if actual_panel_type != args.panel_type:
+            raise ValueError(
+                f"Config expects panel_type={args.panel_type!r}, but {args.panel_path} has panel_type={actual_panel_type!r}"
+            )
+    panel_sha = file_sha256(args.panel_path)
 
     raw_dataset = ParquetBlockRawDataset(args.train_path)
+    ds_fp = dataset_fingerprint(args.train_path)
     full_dataset = IndexedRawDataset(
         raw_dataset,
         min_cell_size=args.min_cell_size,
@@ -215,7 +261,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         train_rows=len(full_dataset),
         panel_path=args.panel_path,
         view_sampler=args.view_sampler,
+        dataset_sha256=ds_fp["sampled_sha256"],
     )
+    manifest_sha = str(manifest["manifest_sha256"])
+
     gate_indices = np.asarray([item["row_index"] for item in manifest["gate"]], dtype=np.int64)
     audit_indices = np.asarray([item["row_index"] for item in manifest["audit"]], dtype=np.int64)
     panel_audit_indices = np.asarray(manifest.get("panel_audit_rows", []), dtype=np.int64)
@@ -297,6 +346,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         {
             **{k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
             "reconstruction_protocol": RECONSTRUCTION_PROTOCOL,
+            "panel_sha256": panel_sha,
+            "manifest_sha256": manifest_sha,
         },
     )
 
@@ -331,6 +382,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
     total_iter = 0
     optimizer_updates = 0
+    skipped_invalid_batches = 0
     hard_negative_steps = 0
     hard_amp_scale_reset = False
     cumulative_beta = 0.0
@@ -339,11 +391,29 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     probe_history: list[dict[str, Any]] = []
 
     own_latest = save_dir / "latest-trainer-state.pt"
-    resume_path = str(own_latest) if own_latest.is_file() else args.resume_state
-    is_own_resume = own_latest.is_file()
+    if args.auto_resume and own_latest.is_file():
+        state_path = str(own_latest)
+        restore_mode = "resume"
+    elif args.resume_state:
+        state_path = str(args.resume_state)
+        restore_mode = "resume"
+    elif args.fork_from:
+        state_path = str(args.fork_from)
+        restore_mode = "fork"
+    else:
+        state_path = ""
+        restore_mode = "fresh"
 
-    if resume_path:
-        st = torch.load(resume_path, map_location="cpu", weights_only=False)
+    if state_path:
+        st = torch.load(state_path, map_location="cpu", weights_only=False)
+        _validate_state_compatibility(
+            st,
+            mode=restore_mode,
+            args=args,
+            panel_sha=panel_sha,
+            manifest_sha=manifest_sha,
+            dataset_rows=len(full_dataset),
+        )
         model.load_state_dict(st["model"], strict=True)
         optimizer.load_state_dict(st["optimizer"])
         if scaler is not None and "scaler" in st:
@@ -351,14 +421,15 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         loader_generator.set_state(st["loader_generator_rng"])
         total_iter = int(st["total_iter"])
         optimizer_updates = int(st["optimizer_updates"])
+        skipped_invalid_batches = int(st.get("skipped_invalid_batches", 0))
         start_epoch = int(st["next_epoch"])
         resume_batch_index = int(st.get("mid_epoch_next_batch_index", 0))
         hard_negative_steps = int(st.get("hard_negative_steps", 0))
         hard_amp_scale_reset = bool(st.get("hard_amp_scale_reset", False))
         cumulative_beta = float(st.get("cumulative_beta", 0.0))
         probe_history = list(st.get("probe_history_tail", []))
-        if args.bio_schedule == "competence_gpc" or is_own_resume:
-            cstate = st["controller"]
+        cstate = st["controller"]
+        if restore_mode == "resume":
             sname = cstate.get("schedule_name", args.bio_schedule)
             if sname in ("competence_gpc", "gpc_tag"):
                 controller = cosine_controller_class(sname).from_state_dict(cstate)
@@ -367,6 +438,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             elif sname in ("fixed0k", "fixed2ep"):
                 controller = FixedOnsetController.from_state_dict(cstate)
                 controller.schedule_name = sname
+        elif args.bio_schedule in ("competence_gpc", "gpc_tag"):
+            # Matched pre-onset fork (e.g. Row B -> Row A): preserve readiness calibration & streak
+            controller = cosine_controller_class(args.bio_schedule).from_state_dict(cstate)
         random.setstate(st["python_rng"])
         np.random.set_state(st["numpy_rng"])
         torch.random.set_rng_state(st["torch_rng"])
@@ -376,15 +450,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     hard_encoder = build_hard_encoder(model, checkpoint_enabled=use_cuda)
     start_step = total_iter
     stop_step = (start_step + args.stop_after_steps) if args.stop_after_steps > 0 else total_steps_planned
+    save_at_steps = _parse_step_set(args.save_at_steps)
     online_path = save_dir / "sentinel_online.jsonl"
     metrics_path = save_dir / "metrics.jsonl"
 
-    def save_rolling_state(ep_idx: int, b_idx: int, ep_done: bool) -> None:
+    def save_trainer_state(ep_idx: int, b_idx: int, ep_done: bool, target_name: str = "latest-trainer-state.pt") -> Path:
         ep_done_eff = bool(ep_done or (b_idx + 1 == steps_per_epoch))
         nxt_ep, nxt_b, _ = checkpoint_position(ep_idx, b_idx + 1, steps_per_epoch, epoch_complete=ep_done_eff)
         payload: dict[str, Any] = {
             "total_iter": total_iter,
             "optimizer_updates": optimizer_updates,
+            "skipped_invalid_batches": skipped_invalid_batches,
             "next_epoch": nxt_ep,
             "mid_epoch_next_batch_index": nxt_b,
             "hard_negative_steps": hard_negative_steps,
@@ -402,24 +478,20 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "bio_schedule": args.bio_schedule,
             "hard_negative_k": args.hard_negative_k,
             "view_sampler": args.view_sampler,
+            "batch_size": args.batch_size,
+            "dataset_rows": len(full_dataset),
+            "panel_sha256": panel_sha,
+            "manifest_sha256": manifest_sha,
         }
         if scaler is not None:
             payload["scaler"] = scaler.state_dict()
         if use_cuda:
             payload["cuda_rng"] = torch.cuda.get_rng_state_all()
-        tmp = save_dir / "latest-trainer-state.pt.tmp"
+        dst = save_dir / target_name
+        tmp = save_dir / f"{target_name}.tmp"
         torch.save(payload, tmp)
-        os.replace(tmp, save_dir / "latest-trainer-state.pt")
-
-    def prepare_inputs(genes: torch.Tensor, values: torch.Tensor, masked_values: torch.Tensor):
-        bs = genes.size(0)
-        cls_g = torch.full((bs, 1), cls_id, dtype=torch.long, device=device)
-        cls_v = torch.full((bs, 1), cls_value, dtype=torch.float32, device=device)
-        ig = torch.cat([cls_g, genes], dim=1)
-        iv = torch.cat([cls_v, masked_values], dim=1)
-        tv = torch.cat([cls_v, values], dim=1)
-        pm = ig.eq(pad_id)
-        return ig, iv, tv, pm
+        os.replace(tmp, dst)
+        return dst
 
     def encode_hard_batch(hard_batch: Any) -> torch.Tensor:
         bs, hk, seq_len = hard_batch.genes.shape
@@ -430,7 +502,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         chunk = args.hard_negative_encode_chunk
         for s in range(0, bs * hk, chunk):
             e = min(s + chunk, bs * hk)
-            hi = prepare_inputs(fg[s:e], fv[s:e], fm[s:e])
+            hi = prepare_model_inputs(
+                fg[s:e], fv[s:e], fm[s:e],
+                cls_token_id=cls_id, pad_token_id=pad_id, cls_value=cls_value,
+            )
             embs.append(F.normalize(hard_encoder(hi[0], hi[1], hi[3]), dim=-1))
         return torch.cat(embs, dim=0).view(bs, hk, -1)
 
@@ -472,6 +547,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
     t0 = time.time()
     consecutive_skips = 0
+    last_epoch = start_epoch
+    last_batch_index = resume_batch_index
+    saved_snapshots: list[str] = []
 
     for epoch in range(start_epoch, args.epochs + 1):
         train_sampler.set_epoch(epoch)
@@ -482,6 +560,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         for batch_index, batch in enumerate(train_loader, start=start_batch):
             if total_iter >= stop_step:
                 break
+            last_epoch = epoch
+            last_batch_index = batch_index
             if total_iter <= args.warmup_iters:
                 ratio = max(total_iter, 1) / max(args.warmup_iters, 1)
                 for group in optimizer.param_groups:
@@ -494,13 +574,20 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             }
             valid_rows = batch["valid"].bool()
             if int(valid_rows.sum().item()) < 2:
+                skipped_invalid_batches += 1
                 continue
             batch = {
                 k: (v[valid_rows] if v.ndim and v.size(0) == valid_rows.size(0) else v)
                 for k, v in batch.items()
             }
-            inputs_1 = prepare_inputs(batch["gene_1"], batch["expr_1"], batch["masked_1"])
-            inputs_2 = prepare_inputs(batch["gene_2"], batch["expr_2"], batch["masked_2"])
+            inputs_1 = prepare_model_inputs(
+                batch["gene_1"], batch["expr_1"], batch["masked_1"],
+                cls_token_id=cls_id, pad_token_id=pad_id, cls_value=cls_value,
+            )
+            inputs_2 = prepare_model_inputs(
+                batch["gene_2"], batch["expr_2"], batch["masked_2"],
+                cls_token_id=cls_id, pad_token_id=pad_id, cls_value=cls_value,
+            )
 
             use_same_view_neg = total_iter >= args.cl_warmup_steps
             beta_now = float(controller.beta_at(total_iter))
@@ -536,6 +623,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                                 mask_value=mask_value,
                                 k=args.hard_negative_k,
                                 seed=stable_seed(args.seed, "hard", total_iter, view),
+                                compute_diagnostics=False,
                             )
                             built_hard[str(view)] = h
                             return h
@@ -590,12 +678,18 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
 
             stop_reason = health_reason(scale=current_scale, consecutive_skips=consecutive_skips)
             if stop_reason:
-                save_rolling_state(epoch, batch_index, False)
+                save_trainer_state(epoch, batch_index, False)
                 raise FloatingPointError(f"Health stop at step {total_iter}: {stop_reason}")
 
             if total_iter % args.probe_interval == 0:
                 run_gate_probe(epoch)
                 model.train()
+
+            if total_iter in save_at_steps:
+                snap = save_trainer_state(
+                    epoch, batch_index, False, target_name=f"trainer-state-step{total_iter}.pt"
+                )
+                saved_snapshots.append(str(snap))
 
             if total_iter % args.log_interval == 0 or total_iter == stop_step:
                 n = max(agg["n"], 1)
@@ -623,20 +717,31 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 agg = {"mlm": 0.0, "mvc": 0.0, "cl": 0.0, "total": 0.0, "n": 0}
 
-            if args.stop_after_steps == 0 and total_iter % args.save_state_interval == 0:
-                save_rolling_state(epoch, batch_index, False)
+            if total_iter % args.save_state_interval == 0:
+                save_trainer_state(epoch, batch_index, False)
 
         if total_iter >= stop_step:
             break
-        save_rolling_state(epoch, steps_per_epoch - 1, True)
+        save_trainer_state(epoch, steps_per_epoch - 1, True)
 
-    final_model_path = save_dir / f"model-ep{args.epochs}.pt"
-    tmp_m = save_dir / f"model-ep{args.epochs}.pt.tmp"
+    full_budget_reached = (
+        args.stop_after_steps == 0
+        and (total_iter + skipped_invalid_batches) >= total_steps_planned
+    )
+    if full_budget_reached:
+        model_path = save_dir / f"model-ep{args.epochs}.pt"
+        if own_latest.is_file():
+            own_latest.unlink()
+    else:
+        model_path = save_dir / f"checkpoint-step{total_iter}.pt"
+        save_trainer_state(last_epoch, last_batch_index, False)
+
+    tmp_m = model_path.with_suffix(".pt.tmp")
     torch.save(model.state_dict(), tmp_m)
-    os.replace(tmp_m, final_model_path)
+    os.replace(tmp_m, model_path)
 
     summary = {
-        "complete": args.stop_after_steps == 0,
+        "complete": bool(full_budget_reached),
         "arm": args.arm,
         "bio_schedule": args.bio_schedule,
         "hard_negative_k": args.hard_negative_k,
@@ -644,19 +749,20 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "seed": args.seed,
         "start_step": start_step,
         "total_iter": total_iter,
+        "total_steps_planned": total_steps_planned,
         "optimizer_updates": optimizer_updates,
+        "skipped_invalid_batches": skipped_invalid_batches,
         "hard_negative_steps": hard_negative_steps,
         "triggered": bool(controller.readiness.triggered),
         "trigger_step": controller.readiness.trigger_step,
         "final_beta": float(controller.beta_at(total_iter)),
         "cumulative_beta": round(cumulative_beta, 3),
+        "saved_snapshots": saved_snapshots,
         "elapsed_seconds": round(time.time() - t0, 2),
-        "model_path": str(final_model_path),
-        "model_sha256": file_sha256(final_model_path),
+        "model_path": str(model_path),
+        "model_sha256": file_sha256(model_path),
     }
     atomic_json_write(save_dir / "training_complete.json", summary)
-    if args.stop_after_steps == 0 and (save_dir / "latest-trainer-state.pt").is_file():
-        (save_dir / "latest-trainer-state.pt").unlink()
     return summary
 
 

@@ -66,6 +66,8 @@ class scModel(nn.Module):
         pad_id = int(vocab[pad_token])
 
         self.embedding = nn.Embedding(ntoken, self.dict_size, padding_idx=pad_id)
+        # Retained on scModel for exact state_dict key compatibility with SCBenchmark
+        # checkpoints (active Transformer dropout lives inside TransformerEncoderLayer).
         self.layer_norm = nn.LayerNorm(d_model)
         if self.dict_size != d_model:
             self.emb_trans = nn.Linear(self.dict_size, d_model)
@@ -289,14 +291,26 @@ class FrozenEncoder(nn.Module):
         }
 
 
-def _extract_model_state_dict(path: Union[str, Path]) -> tuple[dict[str, Tensor], str]:
-    """Load plain model state_dict or trainer-state['model'] dict."""
+def _extract_model_state_dict(
+    path: Union[str, Path],
+    *,
+    allow_unsafe_pickle: bool = False,
+) -> tuple[dict[str, Tensor], str]:
+    """Load plain model state_dict safely (weights_only=True) or trainer-state with opt-in."""
     try:
         raw = torch.load(path, map_location="cpu", weights_only=True)
         if isinstance(raw, dict) and raw and all(isinstance(v, Tensor) for v in raw.values()):
             return raw, "plain_state_dict"
-    except Exception:
-        pass
+    except Exception as safe_err:
+        if not allow_unsafe_pickle:
+            raise ValueError(
+                f"Safe tensor-only load failed for {path}. If loading a trusted full trainer-state "
+                f"checkpoint containing Python/NumPy RNG metadata, pass allow_unsafe_pickle=True."
+            ) from safe_err
+    if not allow_unsafe_pickle:
+        raise ValueError(
+            f"Unsupported safe checkpoint format at {path}; pass allow_unsafe_pickle=True for trusted trainer-state files."
+        )
     raw = torch.load(path, map_location="cpu", weights_only=False)
     if isinstance(raw, dict) and isinstance(raw.get("model"), dict):
         sd = raw["model"]
@@ -334,6 +348,7 @@ def load_encoder(
     device: Union[str, torch.device] = "cpu",
     *,
     strict_scbenchmark_vocab: bool = True,
+    allow_unsafe_pickle: bool = False,
 ) -> tuple[FrozenEncoder, dict[str, int], dict[str, Any]]:
     """Strictly load backbone weights into FrozenEncoder, discarding decoders and auxiliary heads."""
     vocab = json.loads(Path(vocab_path).read_text(encoding="utf-8"))
@@ -344,7 +359,9 @@ def load_encoder(
     ):
         raise ValueError("Vocabulary does not match the 60,697-token SCBenchmark vocabulary")
 
-    state, source_kind = _extract_model_state_dict(checkpoint_path)
+    state, source_kind = _extract_model_state_dict(
+        checkpoint_path, allow_unsafe_pickle=allow_unsafe_pickle
+    )
     state = {k.removeprefix("module."): v for k, v in state.items()}
 
     model = FrozenEncoder(len(vocab), int(vocab["<pad>"]))

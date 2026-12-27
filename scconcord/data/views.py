@@ -182,10 +182,12 @@ class CursorBatchSampler(Sampler[list[int]]):
 
 
 class ParquetBlockRawDataset:
-    """Stream one Parquet shard at a time (or a single Parquet file if unsharded)."""
+    """Stream one Parquet shard at a time (or a single Parquet file if unsharded).
+
+    Picklable across multiprocessing ``spawn`` workers (no module references on self).
+    """
 
     def __init__(self, data_path: str | Path) -> None:
-        import pyarrow as pa
         import pyarrow.parquet as pq
 
         self.data_path = Path(data_path)
@@ -220,8 +222,24 @@ class ParquetBlockRawDataset:
             if expected != self.block_offsets[-1]:
                 raise ValueError(f"Split rows {self.block_offsets[-1]} != source rows {expected}")
 
-        self._pa = pa
-        self._pq = pq
+        self._loaded_block = -1
+        self._table = None
+        self._genes = None
+        self._expressions = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {
+            "data_path": self.data_path,
+            "block_paths": self.block_paths,
+            "block_rows": self.block_rows,
+            "block_offsets": self.block_offsets,
+        }
+
+    def __setstate__(self, state: Mapping[str, Any]) -> None:
+        self.data_path = state["data_path"]
+        self.block_paths = state["block_paths"]
+        self.block_rows = state["block_rows"]
+        self.block_offsets = state["block_offsets"]
         self._loaded_block = -1
         self._table = None
         self._genes = None
@@ -231,13 +249,16 @@ class ParquetBlockRawDataset:
         return self.block_offsets[-1]
 
     def _load_block(self, block: int) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
         self._genes = None
         self._expressions = None
         self._table = None
         gc.collect()
-        self._pa.default_memory_pool().release_unused()
+        pa.default_memory_pool().release_unused()
         start = time.time()
-        parquet = self._pq.ParquetFile(self.block_paths[block], memory_map=True)
+        parquet = pq.ParquetFile(self.block_paths[block], memory_map=True)
         table = parquet.read(columns=["genes", "expressions"], use_threads=False)
         if table.num_rows != self.block_rows[block]:
             raise RuntimeError("Loaded Parquet block has unexpected row count")
@@ -512,6 +533,7 @@ def build_value_derangements(
     mask_value: float,
     k: int,
     seed: int,
+    compute_diagnostics: bool = True,
 ) -> HardNegativeBatch:
     """Build K fixed-identity negatives by deranging visible (unmasked, non-pad) expression values."""
     if genes.shape != values.shape or genes.shape != masked_values.shape:
@@ -538,6 +560,7 @@ def build_value_derangements(
             duplicate_copies += max(k - 1, 0)
             continue
         valid_rows[row] = True
+        perms_row = []
         for copy in range(k):
             permutation = None
             for attempt in range(32):
@@ -549,28 +572,36 @@ def build_value_derangements(
                     signatures.add(signature)
                     break
             assert permutation is not None
-            source_positions = positions[torch.as_tensor(permutation, device=positions.device)]
-            hard_values[row, copy, positions] = values[row, source_positions]
-            hard_masked[row, copy, positions] = masked_values[row, source_positions]
-            fixed_positions += int(np.count_nonzero(permutation == np.arange(count)))
-            permuted_positions += count
+            perms_row.append(permutation)
+            if compute_diagnostics:
+                fixed_positions += int(np.count_nonzero(permutation == np.arange(count)))
+                permuted_positions += count
+        perm_tensor = torch.as_tensor(np.stack(perms_row, axis=0), dtype=torch.long, device=positions.device)
+        src_pos = positions[perm_tensor]  # [k, count]
+        hard_values[row, :, positions] = values[row, src_pos]
+        hard_masked[row, :, positions] = masked_values[row, src_pos]
+        if compute_diagnostics:
             changed_values += int(
-                hard_masked[row, copy, positions].ne(masked_values[row, positions]).sum().item()
+                hard_masked[row, :, positions].ne(masked_values[row, positions][None, :]).sum().item()
             )
-        duplicate_copies += k - len(signatures)
+            duplicate_copies += k - len(signatures)
 
     denominator = max(permuted_positions, 1)
+    diagnostics: dict[str, float | int] = {"k": int(k)}
+    if compute_diagnostics:
+        diagnostics.update(
+            {
+                "actual_changed_fraction": changed_values / denominator,
+                "position_fixed_fraction": fixed_positions / denominator,
+                "duplicate_copy_fraction": duplicate_copies / max(batch_size * k, 1),
+            }
+        )
     return HardNegativeBatch(
         genes=hard_genes,
         values=hard_values,
         masked_values=hard_masked,
         valid_rows=valid_rows,
-        diagnostics={
-            "k": int(k),
-            "actual_changed_fraction": changed_values / denominator,
-            "position_fixed_fraction": fixed_positions / denominator,
-            "duplicate_copy_fraction": duplicate_copies / max(batch_size * k, 1),
-        },
+        diagnostics=diagnostics,
     )
 
 
@@ -597,7 +628,12 @@ def maybe_reset_amp_scale(
         return bool(already_reset)
     if not np.isfinite(float(target_scale)) or float(target_scale) <= 0.0:
         raise ValueError("target_scale must be finite and positive")
-    scaler.update(new_scale=float(target_scale))
+    if hasattr(scaler, "is_enabled") and not scaler.is_enabled():
+        return True
+    if getattr(scaler, "_scale", None) is None and hasattr(scaler, "_init_scale"):
+        scaler._init_scale = float(target_scale)
+    else:
+        scaler.update(new_scale=float(target_scale))
     return True
 
 

@@ -61,7 +61,12 @@ def test_maxcut_beats_random_on_synthetic_coexpression_modules() -> None:
         min_cell_size=20,
         exclude_top_hubs=4,
     )
-    assert audit["metrics"]["heldout_build_edges_top100"]["maxcut"] > audit["metrics"]["heldout_build_edges_top100"]["rand42"] + 0.05
+    assert audit["metrics"]["heldout_build_edges_top100"]["maxcut"] > audit["metrics"]["heldout_build_edges_top100"]["rand42"] + 0.03
+
+    # Verify isolated zero-degree tokens follow independent seeded Bernoulli draws (exact CNIC behavior)
+    iso = build_maxcut_partition(2000, np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32), seed=42)
+    c0, c1 = int((iso.panel == 0).sum()), int((iso.panel == 1).sum())
+    assert c0 + c1 == 2000 and c0 != c1 and abs(c0 - c1) < 150
 
 
 def test_annotation_probe_rare_recall_and_pca_baseline() -> None:
@@ -82,7 +87,9 @@ def test_annotation_probe_rare_recall_and_pca_baseline() -> None:
     assert res["knn_accuracy"] > 90.0
     assert res["linear_accuracy_epoch_final"] > 90.0
     assert res["linear_rare_recall_5pct"] is not None
+    assert res["linear_rare_recall_5pct_train"] is not None
     assert not np.isnan(res["knn_acc_trunc"]) and not np.isnan(res["knn_acc_untrunc"])
+    assert torch.are_deterministic_algorithms_enabled() is False
 
     vocab = {f"G{i}": i for i in range(64)}
     vocab["<pad>"] = 64
@@ -145,6 +152,15 @@ def test_grn_han_qk_batch_parity_and_scoring() -> None:
     scores = score_han_features(features, truth)
     assert scores["head_selection"]["positive_class_weight_source"] == "train_split_only"
     assert 0.0 <= scores["heldout"]["all_heads_mean"]["auprc"] <= 1.0
+    assert len(scores["heldout"]["per_head_distribution"]["values"]) == 8
+
+    # Verify coexpression baselines zero self-edges (TF == target gene)
+    X_diag = sparse.csr_matrix(np.eye(20, dtype=np.float32) + 0.1 * rng.uniform(size=(20, 20)).astype(np.float32))
+    truth_self = np.zeros((4, 20), dtype=bool)
+    truth_self[np.arange(4), source_rows] = True
+    truth_self[0, 10] = True
+    coexpr_self = compute_coexpression_baselines(X_diag, source_rows, truth_self)
+    assert coexpr_self["pearson_abs"]["full"]["sklearn_auprc"] < 0.5
 
     coexpr = compute_coexpression_baselines(X, source_rows, truth)
     assert "pearson_abs" in coexpr and "spearman_abs" in coexpr

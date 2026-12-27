@@ -76,6 +76,25 @@ def test_load_encoder_rejects_disallowed_keys(tmp_path: Path) -> None:
         load_encoder(ckpt_path, vocab_path, device="cpu", strict_scbenchmark_vocab=False)
 
 
+def test_load_encoder_requires_opt_in_for_trainer_state_pickle(tmp_path: Path) -> None:
+    vocab = _tiny_vocab(32)
+    model = scModelCL(vocab, args=ModelConfig(embsize=256, nlayers=6, nheads=8, dropout=0.0))
+    trainer_state = {"model": model.state_dict(), "total_iter": 100}
+    ckpt_path = tmp_path / "trainer_state.pt"
+    vocab_path = tmp_path / "vocab.json"
+    torch.save(trainer_state, ckpt_path)
+    vocab_path.write_text(json.dumps(vocab.get_stoi()), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="allow_unsafe_pickle=True"):
+        load_encoder(ckpt_path, vocab_path, device="cpu", strict_scbenchmark_vocab=False)
+
+    enc, _, audit = load_encoder(
+        ckpt_path, vocab_path, device="cpu", strict_scbenchmark_vocab=False, allow_unsafe_pickle=True
+    )
+    assert isinstance(enc, FrozenEncoder)
+    assert audit["checkpoint_format"] == "trainer_state_model"
+
+
 def test_hard_encoder_checkpoint_matches_direct() -> None:
     vocab = _tiny_vocab(32)
     model = scModelCL(vocab, args=ModelConfig(embsize=256, nlayers=6, nheads=8, dropout=0.0)).eval()

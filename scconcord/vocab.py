@@ -68,18 +68,39 @@ class GeneVocab:
     ) -> "GeneVocab":
         return cls(token_to_idx, default_token=default_token)
 
+    def validate_special_tokens(
+        self,
+        required_tokens: Iterable[str] = ("<pad>", "<cls>"),
+        *,
+        require_contiguous: bool = True,
+    ) -> None:
+        """Verify required special tokens exist and vocabulary indices are unique/contiguous."""
+        for token in required_tokens:
+            if token not in self.vocab:
+                raise ValueError(f"Required special token {token!r} missing from vocabulary")
+        indices = list(self.vocab.values())
+        if len(indices) != len(set(indices)):
+            raise ValueError("Vocabulary contains duplicate token indices")
+        if require_contiguous and indices and set(indices) != set(range(len(indices))):
+            raise ValueError("Vocabulary indices must be contiguous 0..N-1")
+
     @classmethod
     def from_file(
         cls,
         file_path: Union[str, Path],
         *,
         default_token: Optional[str] = "<pad>",
+        allow_unsafe_pickle: bool = False,
     ) -> "GeneVocab":
         path = Path(file_path)
         if path.suffix == ".json":
             token_to_idx = json.loads(path.read_text(encoding="utf-8"))
             return cls.from_dict(token_to_idx, default_token=default_token)
         if path.suffix == ".pkl":
+            if not allow_unsafe_pickle:
+                raise ValueError(
+                    f"Refusing to unpickle {path} without allow_unsafe_pickle=True; prefer JSON vocab files."
+                )
             with path.open("rb") as handle:
                 loaded = pickle.load(handle)
             if isinstance(loaded, Mapping):

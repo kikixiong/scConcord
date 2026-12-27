@@ -31,13 +31,22 @@ def main() -> None:
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--include-coexpr-baselines", action="store_true")
-    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--require-bengrn", action="store_true",
+                   help="Fail rather than falling back to sklearn if upstream bengrn==1.2.4 is unavailable")
+    p.add_argument("--allow-unsafe-pickle", action="store_true")
+    p.add_argument("--device", default="cpu",
+                   help="Manuscript Table 4 protocol uses CPU FP32/FP64 by default; pass 'cuda' to run on GPU")
     args = p.parse_args()
 
     t0 = time.time()
     device = torch.device(args.device)
     han = load_han_prepared(args.han_prepare_dir)
-    model, vocab, audit = load_encoder(args.checkpoint, args.vocab_path, device=device)
+    model, vocab, audit = load_encoder(
+        args.checkpoint,
+        args.vocab_path,
+        device=device,
+        allow_unsafe_pickle=args.allow_unsafe_pickle,
+    )
 
     X = han["expression"]
     gene_ids = han["gene_ids"]
@@ -57,7 +66,7 @@ def main() -> None:
         model, vocab, X, gene_ids, device=device, batch_size=args.batch_size
     )
     features = compute_head_features(means, counts, source_rows, device=device)
-    scores = score_han_features(features, truth)
+    scores = score_han_features(features, truth, require_bengrn=args.require_bengrn)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     np.save(args.out_dir / "head_features.npy", features)
@@ -73,7 +82,9 @@ def main() -> None:
         **scores,
     }
     if args.include_coexpr_baselines:
-        payload["coexpression_baselines"] = compute_coexpression_baselines(X, source_rows, truth)
+        payload["coexpression_baselines"] = compute_coexpression_baselines(
+            X, source_rows, truth, require_bengrn=args.require_bengrn
+        )
 
     atomic_json_write(args.out_dir / "result.json", payload)
     print(
@@ -82,6 +93,7 @@ def main() -> None:
                 "zero_shot_full": payload["zero_shot_full"],
                 "heldout_all_heads": payload["heldout"]["all_heads_mean"],
                 "heldout_selected": payload["heldout"]["selected_mean"],
+                "per_head_median": payload["heldout"]["per_head_distribution"]["median"],
                 "selected_count": payload["head_selection"]["selected_count"],
                 "positive_class_weight": payload["head_selection"]["positive_class_weight"],
             },

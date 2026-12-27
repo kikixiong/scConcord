@@ -18,11 +18,14 @@ latest_logs/
 venv/
 env/
 
-# Data, checkpoints, and experiment outputs (top-level only)
+# Data, checkpoints, generated assets, and local credentials (top-level only)
 /data/
+/assets/
 /runs/
 /outputs/
 /checkpoints/
+.env
+.env.*
 *.pt
 *.pth
 *.ckpt

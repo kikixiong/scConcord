@@ -31,12 +31,13 @@ def main() -> None:
     args = p.parse_args()
 
     vocab = GeneVocab.from_file(args.vocab_path)
+    vocab.validate_special_tokens(("<pad>", "<cls>"), require_contiguous=True)
     raw = ParquetBlockRawDataset(args.train_path)
     ds = IndexedRawDataset(raw, min_cell_size=50, dataset_maxseq=8192, seed=args.seed)
 
     rng = np.random.default_rng(args.seed)
     n_take = min(args.n_cells, len(ds))
-    chosen = np.sort(rng.choice(len(ds), size=n_take, replace=False))
+    chosen = np.sort(rng.choice(len(ds), size=n_take, replace=False).astype(np.int64))
     cells = (ds[int(idx)] for idx in chosen.tolist())
 
     src, dst, weight, degree = build_coexpression_graph(
@@ -45,14 +46,18 @@ def main() -> None:
         top_genes_per_cell=args.top_genes,
         topk_neighbors=args.topk_neighbors,
     )
-    maxcut = build_maxcut_partition(len(vocab), src, dst, weight, degree=degree, seed=args.seed)
+    maxcut = build_maxcut_partition(
+        len(vocab), src, dst, weight, degree=degree, seed=args.seed, panel_build_rows=chosen
+    )
     maxcut.save_npz(args.out_maxcut)
 
     report = {
         "vocab_size": len(vocab),
+        "n_build_cells": int(len(chosen)),
         "n_edges": int(len(src)),
         "panel0_count": int((maxcut.panel == 0).sum()),
         "panel1_count": int((maxcut.panel == 1).sum()),
+        "panel_build_rows_sha256": maxcut.panel_build_rows_sha256,
         "maxcut_cut_fraction_weighted": round(maxcut.cut_fraction, 5),
         "maxcut_cut_fraction_unweighted": round(maxcut.cut_fraction_unweighted, 5),
     }
@@ -66,6 +71,7 @@ def main() -> None:
             weight=weight,
             degree=degree,
             seed=args.seed,
+            panel_build_rows=chosen,
         )
         rand_art.save_npz(args.out_random)
         report["random_cut_fraction_weighted"] = round(rand_art.cut_fraction, 5)

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence, Union
+from typing import Any, Iterable, Mapping, Optional, Sequence, Union
 
 import numpy as np
 from scipy import sparse
@@ -21,20 +22,39 @@ class PartitionArtifact:
     weight: np.ndarray  # float32 [E]
     cut_fraction: float
     cut_fraction_unweighted: float
+    panel_type: str = "maxcut"
+    seed: int = 42
+    panel_build_rows: Optional[np.ndarray] = None
+    panel_build_rows_sha256: str = ""
+    common_manifest_sha256: str = ""
 
     def save_npz(self, path: Union[str, Path]) -> None:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(
-            target,
-            panel=self.panel.astype(np.int8),
-            degree=self.degree.astype(np.float32),
-            src=self.src.astype(np.int32),
-            dst=self.dst.astype(np.int32),
-            weight=self.weight.astype(np.float32),
-            cut_fraction=np.asarray(self.cut_fraction, dtype=np.float64),
-            cut_fraction_unweighted=np.asarray(self.cut_fraction_unweighted, dtype=np.float64),
-        )
+        payload: dict[str, Any] = {
+            "panel": self.panel.astype(np.int8),
+            "degree": self.degree.astype(np.float32),
+            "src": self.src.astype(np.int32),
+            "dst": self.dst.astype(np.int32),
+            "weight": self.weight.astype(np.float32),
+            "cut_fraction": np.asarray(self.cut_fraction, dtype=np.float64),
+            "cut_fraction_unweighted": np.asarray(self.cut_fraction_unweighted, dtype=np.float64),
+            "panel_type": np.asarray(self.panel_type),
+            "method": np.asarray(
+                "raw_cooccurrence_greedy_maxcut" if self.panel_type == "maxcut" else "balanced_random"
+            ),
+            "seed": np.asarray(int(self.seed), dtype=np.int64),
+        }
+        if self.panel_build_rows is not None:
+            rows = np.asarray(self.panel_build_rows, dtype=np.int64)
+            payload["panel_build_rows"] = rows
+            row_hash = self.panel_build_rows_sha256 or hashlib.sha256(rows.tobytes()).hexdigest()
+            payload["panel_build_rows_sha256"] = np.asarray(row_hash)
+        elif self.panel_build_rows_sha256:
+            payload["panel_build_rows_sha256"] = np.asarray(self.panel_build_rows_sha256)
+        if self.common_manifest_sha256:
+            payload["common_manifest_sha256"] = np.asarray(self.common_manifest_sha256)
+        np.savez_compressed(target, **payload)
 
 
 def weighted_cut_fraction(
@@ -162,24 +182,29 @@ def build_maxcut_partition(
     *,
     degree: np.ndarray | None = None,
     seed: int = 42,
+    panel_build_rows: Optional[np.ndarray] = None,
+    common_manifest_sha256: str = "",
 ) -> PartitionArtifact:
     """Weighted-degree greedy count-based MaxCut bipartition (Section 2.2 & Supp. S2.1).
 
-    Genes are ordered by decreasing incident co-occurrence weight and placed opposite the
-    panel holding more already-assigned neighbors (counting each neighbor once, with seeded
-    tie-breaking). Isolated genes are assigned uniformly at random with balance.
+    Matches the exact reference implementation: genes are ordered by decreasing incident
+    co-occurrence weight via stable argsort and placed opposite the panel holding more
+    already-assigned neighbors (counting each neighbor once regardless of weight). Exact
+    ties (including isolated zero-degree vocabulary tokens) are broken by independent
+    seeded Bernoulli draws ``rng.integers(0, 2)``, yielding a naturally near-balanced
+    bipartition (30,436 vs. 30,261 on the 60,697-token vocabulary).
     """
     src = np.asarray(src, dtype=np.int32)
     dst = np.asarray(dst, dtype=np.int32)
     weight = np.asarray(weight, dtype=np.float32)
     if degree is None:
         deg = np.zeros(vocab_size, dtype=np.float64)
-        np.add.at(deg, src, weight)
-        np.add.at(deg, dst, weight)
+        if len(src):
+            np.add.at(deg, src, weight)
+            np.add.at(deg, dst, weight)
     else:
         deg = np.asarray(degree, dtype=np.float64)
 
-    # Build adjacency lists in CSR form for fast greedy traversal
     adj = sparse.csr_matrix(
         (
             np.ones(2 * len(src), dtype=np.int8),
@@ -189,13 +214,9 @@ def build_maxcut_partition(
     )
     indptr, indices = adj.indptr, adj.indices
 
-    rng = np.random.default_rng(seed)
-    tie_noise = rng.random(vocab_size)
-    # Sort descending by degree, with deterministic seeded tie-breaking
-    order = np.lexsort((tie_noise, -deg))
-
+    order = np.argsort(-deg, kind="stable")
     panel = np.full(vocab_size, -1, dtype=np.int8)
-    count_side = [0, 0]
+    rng = np.random.default_rng(int(seed))
 
     for node in order.tolist():
         s, e = indptr[node], indptr[node + 1]
@@ -208,21 +229,19 @@ def build_maxcut_partition(
             elif side == 1:
                 c1 += 1
         if c0 > c1:
-            chosen = 1
+            panel[node] = 1
         elif c1 > c0:
-            chosen = 0
+            panel[node] = 0
         else:
-            if count_side[0] < count_side[1]:
-                chosen = 0
-            elif count_side[1] < count_side[0]:
-                chosen = 1
-            else:
-                chosen = int(rng.integers(0, 2))
-        panel[node] = chosen
-        count_side[chosen] += 1
+            panel[node] = int(rng.integers(0, 2))
 
     cut_w = weighted_cut_fraction(src, dst, weight.astype(np.float64), panel)
     cut_u = weighted_cut_fraction(src, dst, np.ones_like(weight, dtype=np.float64), panel)
+    row_hash = (
+        hashlib.sha256(np.asarray(panel_build_rows, dtype=np.int64).tobytes()).hexdigest()
+        if panel_build_rows is not None
+        else ""
+    )
     return PartitionArtifact(
         panel=panel,
         degree=deg.astype(np.float32),
@@ -231,6 +250,11 @@ def build_maxcut_partition(
         weight=weight,
         cut_fraction=cut_w,
         cut_fraction_unweighted=cut_u,
+        panel_type="maxcut",
+        seed=int(seed),
+        panel_build_rows=panel_build_rows,
+        panel_build_rows_sha256=row_hash,
+        common_manifest_sha256=common_manifest_sha256,
     )
 
 
@@ -243,9 +267,11 @@ def build_balanced_random_partition(
     weight: np.ndarray | None = None,
     degree: np.ndarray | None = None,
     seed: int = 42,
+    panel_build_rows: Optional[np.ndarray] = None,
+    common_manifest_sha256: str = "",
 ) -> PartitionArtifact:
-    """Create a cardinality-matched balanced random bipartition (Table 2 Row G)."""
-    rng = np.random.default_rng(seed)
+    """Create a cardinality-matched balanced random bipartition (Table 2 Rows G & H)."""
+    rng = np.random.default_rng(int(seed))
     if reference_panel is not None:
         ref = np.asarray(reference_panel, dtype=np.int8)
         n0 = int((ref == 0).sum())
@@ -261,6 +287,11 @@ def build_balanced_random_partition(
     deg_arr = np.zeros(vocab_size, dtype=np.float32) if degree is None else np.asarray(degree, dtype=np.float32)
     cut_w = weighted_cut_fraction(src_arr, dst_arr, w_arr.astype(np.float64), panel) if len(src_arr) else float("nan")
     cut_u = weighted_cut_fraction(src_arr, dst_arr, np.ones_like(w_arr, dtype=np.float64), panel) if len(src_arr) else float("nan")
+    row_hash = (
+        hashlib.sha256(np.asarray(panel_build_rows, dtype=np.int64).tobytes()).hexdigest()
+        if panel_build_rows is not None
+        else ""
+    )
     return PartitionArtifact(
         panel=panel,
         degree=deg_arr,
@@ -269,6 +300,11 @@ def build_balanced_random_partition(
         weight=w_arr,
         cut_fraction=cut_w,
         cut_fraction_unweighted=cut_u,
+        panel_type="balanced_random",
+        seed=int(seed),
+        panel_build_rows=panel_build_rows,
+        panel_build_rows_sha256=row_hash,
+        common_manifest_sha256=common_manifest_sha256,
     )
 
 
@@ -286,7 +322,7 @@ def audit_heldout_cut_preservation(
     min_cell_size: int = 50,
     exclude_top_hubs: int = 100,
 ) -> dict[str, Any]:
-    """Audit sparse co-expression cut preservation on strictly held-out cells (Supp. Table S4)."""
+    """Audit sparse co-expression cut preservation on strictly held-out cells (Supp. Section S4.5)."""
     n_genes = len(maxcut_panel)
     panels: dict[str, np.ndarray] = {"maxcut": np.asarray(maxcut_panel, dtype=np.int8)}
     for name, pan in random_panels.items():

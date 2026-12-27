@@ -159,15 +159,15 @@ class GeneTokenQKCapture:
             mask = self._pos_mask
             cand_idx = self._cand_flat
             for kind, tensor in ((0, q), (1, k)):
-                self.sums[layer_idx, kind, 0] += tensor[:, 0].sum(dim=0).double().cpu().numpy()
-                gene_vecs = tensor[:, 1:][mask]
+                self.sums[layer_idx, kind, 0] += tensor[:, 0].double().sum(dim=0).cpu().numpy()
+                gene_vecs = tensor[:, 1:][mask].double()
                 gene_acc = torch.zeros(
                     (self.num_candidates, self.num_heads, self.head_dim),
-                    dtype=torch.float32,
+                    dtype=torch.float64,
                     device=tensor.device,
                 )
                 gene_acc.index_add_(0, cand_idx, gene_vecs)
-                self.sums[layer_idx, kind, 1:] += gene_acc.double().cpu().numpy()
+                self.sums[layer_idx, kind, 1:] += gene_acc.cpu().numpy()
             self.calls[layer_idx] += 1
 
         return _pre_hook
@@ -264,7 +264,12 @@ def compute_head_features(
     return features
 
 
-def _score_full_universe(scores: np.ndarray, truth: np.ndarray) -> dict[str, Any]:
+def _score_full_universe(
+    scores: np.ndarray,
+    truth: np.ndarray,
+    *,
+    require_bengrn: bool = False,
+) -> dict[str, Any]:
     """Score full TF x gene matrix; uses upstream BenGRN 1.2.4 if installed, else sklearn."""
     scores_f = np.asarray(scores, dtype=np.float64)
     truth_b = np.asarray(truth, dtype=bool)
@@ -297,10 +302,15 @@ def _score_full_universe(scores: np.ndarray, truth: np.ndarray) -> dict[str, Any
                 "rand_precision": rand_p,
             }
         )
-    except ImportError:
+    except (ImportError, AttributeError) as err:
+        if require_bengrn:
+            raise RuntimeError(
+                "Authoritative Table 4 ZS-Full/EPR scoring requires upstream bengrn==1.2.4 "
+                "with NumPy <2.4 (install via `pip install -e \".[grn]\"`)."
+            ) from err
         out.update(
             {
-                "scorer": "sklearn_fallback_install_bengrn_1_2_4_for_legacy_epr",
+                "scorer": "sklearn_fallback_install_bengrn_1_2_4_numpy_lt_2_4_for_legacy_epr",
                 "auprc_raw": sk_auprc,
                 "auprc_above_random": sk_auprc - prev,
                 "ap": sk_ap,
@@ -310,8 +320,13 @@ def _score_full_universe(scores: np.ndarray, truth: np.ndarray) -> dict[str, Any
     return out
 
 
-def score_han_features(features: np.ndarray, truth: np.ndarray) -> dict[str, Any]:
-    """Score zero-shot mean attention and 50/50 edge-holdout non-negative Ridge head selection."""
+def score_han_features(
+    features: np.ndarray,
+    truth: np.ndarray,
+    *,
+    require_bengrn: bool = False,
+) -> dict[str, Any]:
+    """Score zero-shot mean attention, 48-head held-out distribution, and 50/50 Ridge selection."""
     n_heads_total = features.shape[-1]
     observed_mean = features.mean(axis=-1)
     x = features.reshape(-1, n_heads_total)
@@ -359,12 +374,28 @@ def score_han_features(features: np.ndarray, truth: np.ndarray) -> dict[str, Any
             "entries": int(len(test_idx)),
         }
 
+    # Per-head held-out AUPRC distribution (Supplementary Table S5)
+    per_head_auprc: list[float] = []
+    for h_idx in range(n_heads_total):
+        p_h, r_h, _ = precision_recall_curve(y[test_idx], x[test_idx, h_idx])
+        per_head_auprc.append(float(auc(r_h, p_h)))
+    ph_arr = np.asarray(per_head_auprc, dtype=np.float64)
+
     return {
-        "zero_shot_full": _score_full_universe(observed_mean, truth),
+        "zero_shot_full": _score_full_universe(observed_mean, truth, require_bengrn=require_bengrn),
         "heldout": {
             "all_heads_mean": _heldout_metrics(observed_mean.ravel()[test_idx]),
             "selected_mean": _heldout_metrics(chosen.ravel()[test_idx]) if chosen is not None else None,
             "ridge_decision_diagnostic": _heldout_metrics(clf.decision_function(x[test_idx])),
+            "per_head_distribution": {
+                "values": per_head_auprc,
+                "min": float(ph_arr.min()),
+                "q25": float(np.quantile(ph_arr, 0.25)),
+                "median": float(np.median(ph_arr)),
+                "q75": float(np.quantile(ph_arr, 0.75)),
+                "max": float(ph_arr.max()),
+                "mean": float(ph_arr.mean()),
+            },
         },
         "head_selection": {
             "split": {
@@ -388,8 +419,10 @@ def compute_coexpression_baselines(
     x_csr: sparse.csr_matrix,
     source_rows: np.ndarray,
     truth: np.ndarray,
+    *,
+    require_bengrn: bool = False,
 ) -> dict[str, Any]:
-    """Compute expression-only Pearson |r| and Spearman |rho| baselines (Table 4)."""
+    """Compute expression-only Pearson |r| and Spearman |rho| baselines with self-edges zeroed (Table 4)."""
     X_dense = x_csr.toarray().astype(np.float64)
     y = np.asarray(truth, dtype=bool).ravel()
     _, test_idx = train_test_split(np.arange(len(y)), random_state=0, train_size=0.5, shuffle=True)
@@ -398,7 +431,9 @@ def compute_coexpression_baselines(
         centered = mat - mat.mean(axis=0, keepdims=True)
         norms = np.linalg.norm(centered, axis=0, keepdims=True)
         safe = np.where(norms > 1e-12, centered / np.maximum(norms, 1e-12), 0.0)
-        return np.abs(safe[:, source_rows].T @ safe)
+        corr = np.abs(safe[:, source_rows].T @ safe)
+        corr[np.arange(len(source_rows)), source_rows] = 0.0
+        return corr
 
     pearson_scores = _corr_matrix(X_dense)
     ranks = np.apply_along_axis(rankdata, 0, X_dense)
@@ -410,7 +445,7 @@ def compute_coexpression_baselines(
         prev = float(y[test_idx].mean())
         ho_auprc = float(auc(r, p))
         out[name] = {
-            "full": _score_full_universe(mat, truth),
+            "full": _score_full_universe(mat, truth, require_bengrn=require_bengrn),
             "heldout": {
                 "auprc": ho_auprc,
                 "auprc_above_random": ho_auprc - prev,

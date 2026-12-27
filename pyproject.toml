@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scconcord"
-version = "1.0.0"
+version = "1.0.1"
 description = "scConcord: Transcriptome-Aware Contrastive Single-Cell Pretraining"
 readme = "README.md"
 license = {text = "MIT"}
@@ -25,7 +25,7 @@ keywords = [
     "gene-regulatory-networks",
 ]
 dependencies = [
-    "torch>=2.1.0",
+    "torch>=2.3.0",
     "numpy>=1.26.0",
     "scipy>=1.11.0",
     "scikit-learn>=1.3.0",
@@ -35,7 +35,10 @@ dependencies = [
 [project.optional-dependencies]
 grn = [
     "bengrn==1.2.4",
+    "numpy>=1.26.0,<2.4",
     "anndata>=0.10.0",
+    "scanpy>=1.9.0",
+    "pandas>=2.0.0",
 ]
 dev = [
     "pytest>=7.4.0",

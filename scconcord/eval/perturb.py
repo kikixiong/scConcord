@@ -23,6 +23,7 @@ from torch.utils.data import Subset
 from scconcord.data.views import (
     DeterministicPairCollator,
     IndexedRawDataset,
+    ParquetBlockRawDataset,
     SparseParquetRawDataset,
 )
 from scconcord.model.backbone import FrozenEncoder
@@ -182,24 +183,40 @@ def eval_unseen_perturbations(
     model: FrozenEncoder,
     vocab: dict[str, int],
     manifest_path: Path,
-    sentinel_cache_path: Path,
     panel_path: Path,
     out_path: Path,
+    sentinel_cache_path: Path | None = None,
+    train_path: Path | None = None,
     device: torch.device = torch.device("cpu"),
     n_cells: int = 1024,
     k_pool: int = 8,
     max_seq_len: int = 512,
 ) -> dict[str, Any]:
-    """Run Table 3 unseen expression-value perturbation diagnostics from held-out gate cells."""
+    """Run Table 3 unseen expression-value perturbation diagnostics from held-out gate cells.
+
+    Accepts either a materialized ``sentinel_cache_path`` (written by
+    ``scripts/build_sentinel_manifest.py --write-sentinel-cache``) OR ``train_path`` directly.
+    Note: Table 3 uses rejection-sampled uniform fixed-point-free derangements for Full Derang
+    (training K=4 uses single-cycle Sattolo derangements; both have zero fixed positions).
+    """
+    if sentinel_cache_path is None and train_path is None:
+        raise ValueError("Provide either sentinel_cache_path or train_path")
     t0 = time.time()
     pad_id = int(vocab["<pad>"])
     cls_id = int(vocab["<cls>"])
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    panel = np.load(panel_path)["panel"].astype(np.int8)
+    panel = np.load(panel_path, allow_pickle=False)["panel"].astype(np.int8)
     gate_idx = np.asarray([x["row_index"] for x in manifest["gate"][:n_cells]], dtype=np.int64)
-    sparse_raw = SparseParquetRawDataset(sentinel_cache_path, total_rows=int(manifest["dataset"]["rows"]))
-    ds = Subset(IndexedRawDataset(sparse_raw, min_cell_size=50, dataset_maxseq=8192, seed=42), python_indices(gate_idx))
+    if sentinel_cache_path is not None and sentinel_cache_path.is_file():
+        raw_source: Any = SparseParquetRawDataset(
+            sentinel_cache_path, total_rows=int(manifest["dataset"]["rows"])
+        )
+    elif train_path is not None:
+        raw_source = ParquetBlockRawDataset(train_path)
+    else:
+        raise FileNotFoundError(f"Sentinel cache {sentinel_cache_path} not found and --train-path not set")
+    ds = Subset(IndexedRawDataset(raw_source, min_cell_size=50, dataset_maxseq=8192, seed=42), python_indices(gate_idx))
     collator = DeterministicPairCollator(
         vocab_size=len(vocab),
         max_seq_len=max_seq_len,
